@@ -7,9 +7,10 @@
  * e = setpoint - PV (heater heats when PV is below setpoint). Nothing is saved to flash:
  * the PC GUI pushes the settings after connecting. After a reset the heater is off / manual.
  *
- * Serial out (115200), every 200 ms:
+ * Serial out (115200), every LOOP_MS (50 ms):
  *   DATA <ms> <V> <mA> <mW> <ohm> <ambient C> <IR C> <pwm %> <auto 0/1> <src 0-2>
  *   CFG <src> <kp> <ki> <kd> <sp>        (reply to "get")
+ *   JW <mJ delivered> <ms>               (the jw energy target was reached, power PID now holds)
  *   OK ... / ERR ...
  * Serial in (newline terminated):
  *   pwm <0-100>             manual PWM %, leaves auto mode
@@ -17,6 +18,7 @@
  *   src <0-2>               choose PID input
  *   sp <src> <value>        setpoint of that input
  *   pid <src> <kp> <ki> <kd>
+ *   jw <mJ> <mW>            100 % PWM until <mJ> are delivered (integrated V*I), then power PID at <mW>
  *   hb                      heartbeat; the GUI sends it every cycle
  *
  * Host watchdog: no complete line from the PC for HOST_TIMEOUT_MS -> auto off, heater 0.
@@ -51,7 +53,7 @@ const float BUS_VOLTS_PER_LSB = 0.008f;     // 8mV
 #define HEATER_MAX_SAFE_TEMP_C 100.0f  // IR above this forces the heater off in every mode
 #define HOST_TIMEOUT_MS 2000
 #define PWM_BITS 12                   // finer than 8 bit
-#define LOOP_MS 200
+#define LOOP_MS 50
 // Smallest duty the 12 bit PWM can make (1 count, about 0.024 %). PID and manual never go below it while the heater is
 // on; exactly 0 (pwm 0, auto 0, ALL OFF, watchdog, over-temperature) is still a real off.
 #define MIN_PWM_PCT (100.0f / ((1 << PWM_BITS) - 1))
@@ -71,6 +73,12 @@ Pid pid[NUM_SRC] = {
 };
 Src activeSrc = SRC_IR;
 bool autoMode = false;
+// "jw <mJ> <mW>": 100 % PWM until the measured power has delivered that energy, then the power PID at <mW>.
+// Done here, not in the PC, so the switch is not late by the serial / GUI delay.
+bool jwActive = false;
+float jwTargetMj = 0, jwMj = 0, jwHoldMw = 0;  // jwMj: energy up to the last reading
+float jwLastMw = 0;
+uint32_t jwLastMs = 0;
 float pwmPct = 0;
 uint32_t lastRxMs = 0;
 
@@ -158,13 +166,25 @@ void handleCommand(const char *line) {
   if (strcmp(line, "hb") == 0) return;
   if (sscanf(line, "pwm %f", &a) == 1 && a >= 0 && a <= 100) {
     autoMode = false;
+    jwActive = false;
     setHeater(a > 0 ? max(a, MIN_PWM_PCT) : 0);  // 0 stays a real off (ALL OFF, disconnect)
     Serial.printf("OK: pwm %g\n", pwmPct);
   } else if (sscanf(line, "auto %d", &n) == 1 && (n == 0 || n == 1)) {
+    jwActive = false;
     if (n && !autoMode) resetPid(pid[activeSrc]);
     autoMode = n;
     if (!autoMode) setHeater(0);
     Serial.printf("OK: auto %d\n", n);
+  } else if (sscanf(line, "jw %f %f", &a, &b) == 2 && a > 0 && b > 0) {
+    autoMode = false;
+    jwActive = true;
+    jwTargetMj = a;
+    jwMj = 0;
+    jwHoldMw = b;
+    jwLastMw = 0;
+    jwLastMs = millis();
+    setHeater(100);
+    Serial.printf("OK: jw %g mJ then %g mW\n", a, b);
   } else if (sscanf(line, "src %d", &s) == 1 && s >= 0 && s < NUM_SRC) {
     activeSrc = (Src)s;
     resetPid(pid[s]);
@@ -202,17 +222,28 @@ void pollSerial() {
   }
 }
 
+// Energy target reached: hand over to the power PID right away, with its first output already applied
+void finishJw(float mj, uint32_t ms) {
+  jwActive = false;
+  activeSrc = SRC_POW;
+  pid[SRC_POW].sp = jwHoldMw;
+  resetPid(pid[SRC_POW]);
+  autoMode = true;
+  setHeater(max(runPid(pid[SRC_POW], jwLastMw, LOOP_MS / 1000.0f), MIN_PWM_PCT));
+  Serial.printf("JW %.1f %lu\n", mj, (unsigned long)ms);
+}
+
 void setup() {
   // No "while (!Serial)": the heater logic must run without a PC attached.
   Serial.begin(115200);
   Wire.begin(I2C_SDA, I2C_SCL);
 
-  // INA3221: all 3 channels enabled, continuous shunt+bus conversion, 1.1 ms each, averaged over 16 samples
-  // (config 0x7527: AVG bits 11-9 = 010). One cycle = 3 ch * 2.2 ms * 16 = about 106 ms, so every reading is a mean over
-  // about 100 PWM periods and fits the 200 ms loop; it lags the heater by roughly 50 ms.
+  // INA3221: all 3 channels enabled, continuous shunt+bus conversion, 1.1 ms each, averaged over 4 samples
+  // (config 0x7327: AVG bits 11-9 = 001). One cycle = 3 ch * 2.2 ms * 4 = about 26 ms, so every reading is a mean over
+  // about 25 PWM periods and each 50 ms loop gets a fresh one; it lags the heater by roughly 15 ms.
   Wire.beginTransmission(INA3221_ADDR);
   Wire.write(INA3221_REG_CONFIG);
-  Wire.write(0x75);
+  Wire.write(0x73);
   Wire.write(0x27);
   Wire.endTransmission();
 
@@ -227,6 +258,10 @@ void loop() {
   // Wait out the period while listening for commands
   while ((int32_t)(millis() - next) < 0) {
     pollSerial();
+    if (jwActive) {  // between readings: last power * elapsed time, checked every ms
+      float est = jwMj + jwLastMw * (millis() - jwLastMs) / 1000.0f;
+      if (est >= jwTargetMj) finishJw(est, millis());
+    }
     delay(1);
   }
   uint32_t now = millis();
@@ -240,6 +275,13 @@ void loop() {
   float ambientTemp = readMlxTemperature(MLX90614_REG_TA);
   float objectTemp = readMlxTemperature(MLX90614_REG_TOBJ1);
 
+  if (jwActive) {
+    float mw = isnan(power) ? 0 : power * 1000.0f;
+    jwMj += mw * dt;  // new reading: it replaces the estimate made since the last one
+    jwLastMw = mw;
+    jwLastMs = now;
+    if (jwMj >= jwTargetMj) finishJw(jwMj, now);
+  }
   if (autoMode) {
     float pv;
     switch (activeSrc) {
@@ -259,6 +301,7 @@ void loop() {
   }
   if (!isnan(objectTemp) && objectTemp >= HEATER_MAX_SAFE_TEMP_C) setHeater(0);
   if (now - lastRxMs > HOST_TIMEOUT_MS) {  // PC gone: no PWM at all
+    jwActive = false;
     autoMode = false;
     setHeater(0);
   }

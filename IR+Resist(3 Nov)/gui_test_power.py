@@ -12,7 +12,7 @@ then one row is appended to output/gather_data_pwm.csv and the time-series CSV +
 
 "Set to [temp] C" + Go runs R0 + pulse + prediction, then holds the predicted resistance for 20 s with the
 resistance PID: no IR, nothing recorded, heater off at the end.
-"mJ, then mW  Record": 100 % PWM until the mJ are delivered (integrated measured power), then the power PID at the mW for 30 s, heater off, CSV + png saved.
+"mJ, then mW  Record": the board runs 100 % PWM until the mJ are delivered (its own 50 ms loop, checked every ms between readings; command jw), then the power PID at the mW for 30 s, heater off, CSV + png saved.
 "Go, then hold P" holds R until it is steady (min 5 s, R within 1 ohm over 2 s, abort after 30 s), averages the power of the last 2 s, then holds that power with the power PID for 5 s.
 
 Prediction (Set to only): ln fits of R against x = dR/dt * R0 / P, joined linearly in real T:
@@ -100,7 +100,7 @@ def parse_data(line):
         v = [float(x) for x in f[1:]]  # float() accepts 'nan' / '-nan'
     except ValueError:
         return None
-    return dict(volt=v[1], ma=v[2], mw=v[3], ohm=v[4], amb=v[5], ir=ir_real(v[6]), pwm=v[7],
+    return dict(ms=v[0], volt=v[1], ma=v[2], mw=v[3], ohm=v[4], amb=v[5], ir=ir_real(v[6]), pwm=v[7],
                 auto=int(v[8]), src=int(v[9]))
 
 
@@ -131,6 +131,7 @@ class App:
         self.stop_reader = threading.Event()
         self.rx = queue.Queue()
         self.t0 = time.time()
+        self.ms0 = self.jw_mj = None
         self.times, self.ir, self.res, self.pwm, self.pw = [], [], [], [], []
         self.log = []  # full history for the CSV (the plot lists get trimmed)
         self.cfg = self.load_settings()
@@ -409,7 +410,9 @@ class App:
             return
         self.x_pulse = None
         self.clear_data()
-        self.set_pwm(PULSE_PWM)
+        self.jw_mj = None
+        self.auto_var.set(False)
+        self.send(f"jw {joule:g} {watt:g}")  # the board switches itself at the target
         self.note(f"--- {joule:g} mJ at {PULSE_PWM:g} % PWM, then {watt:g} mW  {datetime.now():%H:%M:%S} ---")
         self.test = {"phase": "heat", "joule": joule, "watt": watt}
 
@@ -462,7 +465,7 @@ class App:
         if not self.ser:
             self.abort_test("ESP disconnected")
             return
-        now = time.time() - self.t0
+        now = self.times[-1] if self.times else 0.0  # board clock
         self.test_var.set(f"{t['phase']} ({now:.0f} s)")
         if t["phase"] == "r0" and now >= T_R0:
             r0 = mean([r[3] for r in self.rows(T_R0 - 1, T_R0)])
@@ -472,14 +475,13 @@ class App:
             t.update(phase="pulse", r0=r0)
             self.set_pwm(PULSE_PWM)
         elif t["phase"] == "heat":
-            rows = self.rows(0, now + 1)
-            e = sum((float(b[6]) + float(a[6])) / 2 * (float(b[0]) - float(a[0])) for a, b in zip(rows, rows[1:]))
-            if e >= t["joule"]:
-                self.note(f"{e:.0f} mJ delivered after {now:.1f} s, holding {t['watt']:g} mW for {T_JW_HOLD:.0f} s ...")
+            if self.jw_mj is not None:
+                self.note(f"{self.jw_mj:.0f} mJ delivered after {now:.2f} s, holding {t['watt']:g} mW for {T_JW_HOLD:.0f} s ...")
                 t.update(phase="watt", t_w=now)
-                self.hold("pow", t["watt"])
+                self.sp_vars[SRC["pow"]].set(f"{t['watt']:g}")
+                self.src_var.set(SRC["pow"])
             elif now >= T_JW_HEAT_MAX:
-                self.abort_test(f"only {e:.0f} mJ after {T_JW_HEAT_MAX:.0f} s")
+                self.abort_test(f"energy target not reached after {T_JW_HEAT_MAX:.0f} s")
         elif t["phase"] == "watt" and now >= t["t_w"] + T_JW_HOLD:
             self.test = None
             self.auto_var.set(False)
@@ -572,22 +574,27 @@ class App:
     # ---------- data ----------
     def clear_data(self):
         self.t0 = time.time()
+        self.ms0 = None  # time axis = the board's clock (arrival times clump when the GUI drains a burst)
         for a in (self.times, self.ir, self.res, self.pwm, self.pw, self.log):
             a.clear()
 
     def handle(self, line):
         d = parse_data(line)
         if d is None:
-            if line.startswith(("OK", "ERR")):
+            if line.startswith("JW "):  # board reached the mJ target: "JW <mJ delivered> <ms>"
+                self.jw_mj = float(line.split()[1])
+            elif line.startswith(("OK", "ERR")):
                 self.status.set(line)
             return
-        self.times.append(time.time() - self.t0)
+        if self.ms0 is None:
+            self.ms0 = d["ms"]
+        self.times.append((d["ms"] - self.ms0) / 1000)
         self.ir.append(d["ir"])
         self.res.append(d["ohm"])
         self.pwm.append(d["pwm"])
         self.pw.append(d["mw"])
         self.auto_var.set(bool(d["auto"]))  # board drops to manual if the PC goes quiet
-        self.log.append([f"{self.times[-1]:.1f}", datetime.now().isoformat(timespec="seconds"),
+        self.log.append([f"{self.times[-1]:.3f}", datetime.now().isoformat(timespec="seconds"),
                          d["ir"], d["ohm"], d["volt"], d["ma"], d["mw"], d["pwm"], d["auto"], d["src"]])
         self.read_lbl["ir"].config(text=f"{d['ir']:.2f} °C")
         self.read_lbl["res"].config(text=f"{d['ohm']:.2f} Ω")
