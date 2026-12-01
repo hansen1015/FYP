@@ -12,7 +12,7 @@ then one row is appended to output/gather_data_pwm.csv and the time-series CSV +
 
 "Set to [temp] C" + Go runs R0 + pulse + prediction, then holds the predicted resistance for 20 s with the
 resistance PID: no IR, nothing recorded, heater off at the end.
-"mJ, then mW  Record": the board runs 100 % PWM until the mJ are delivered (its own 50 ms loop, checked every ms between readings; command jw), then the power PID at the mW for 30 s, heater off, CSV + png saved.
+"mJ, then mW  Record": one `jw <mJ> <mW> <s>` command, the board does everything (100 % PWM until the mJ, power PID for 30 s, heater off); the GUI only monitors and saves, then the power PID at the mW for 30 s, heater off, CSV + png saved.
 "Go, then hold P" holds R until it is steady (min 5 s, R within 1 ohm over 2 s, abort after 30 s), averages the power of the last 2 s, then holds that power with the power PID for 5 s.
 
 Prediction (Set to only): ln fits of R against x = dR/dt * R0 / P, joined linearly in real T:
@@ -131,7 +131,7 @@ class App:
         self.stop_reader = threading.Event()
         self.rx = queue.Queue()
         self.t0 = time.time()
-        self.ms0 = self.jw_mj = None
+        self.ms0 = self.jw_mj = self.jw_done = None
         self.times, self.ir, self.res, self.pwm, self.pw = [], [], [], [], []
         self.log = []  # full history for the CSV (the plot lists get trimmed)
         self.cfg = self.load_settings()
@@ -410,9 +410,9 @@ class App:
             return
         self.x_pulse = None
         self.clear_data()
-        self.jw_mj = None
+        self.jw_mj = self.jw_done = None
         self.auto_var.set(False)
-        self.send(f"jw {joule:g} {watt:g}")  # the board switches itself at the target
+        self.send(f"jw {joule:g} {watt:g} {T_JW_HOLD:g}")  # the board does the whole sequence, this is only a monitor
         self.note(f"--- {joule:g} mJ at {PULSE_PWM:g} % PWM, then {watt:g} mW  {datetime.now():%H:%M:%S} ---")
         self.test = {"phase": "heat", "joule": joule, "watt": watt}
 
@@ -482,7 +482,10 @@ class App:
                 self.src_var.set(SRC["pow"])
             elif now >= T_JW_HEAT_MAX:
                 self.abort_test(f"energy target not reached after {T_JW_HEAT_MAX:.0f} s")
-        elif t["phase"] == "watt" and now >= t["t_w"] + T_JW_HOLD:
+        elif t["phase"] == "watt" and not self.jw_done:
+            if now >= t["t_w"] + T_JW_HOLD + 3:
+                self.abort_test("board did not report the end of the hold")
+        elif t["phase"] == "watt":
             self.test = None
             self.auto_var.set(False)
             self.send("auto 0")
@@ -583,6 +586,8 @@ class App:
         if d is None:
             if line.startswith("JW "):  # board reached the mJ target: "JW <mJ delivered> <ms>"
                 self.jw_mj = float(line.split()[1])
+            elif line.startswith("JWDONE"):
+                self.jw_done = True
             elif line.startswith(("OK", "ERR")):
                 self.status.set(line)
             return

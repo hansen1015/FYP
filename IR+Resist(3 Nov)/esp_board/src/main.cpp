@@ -7,7 +7,7 @@
  * e = setpoint - PV (heater heats when PV is below setpoint). Nothing is saved to flash:
  * the PC GUI pushes the settings after connecting. After a reset the heater is off / manual.
  *
- * Serial out (115200), every LOOP_MS (50 ms):
+ * Serial out (115200), every DATA_MS (50 ms); sensors are read and the PID runs every LOOP_MS (10 ms):
  *   DATA <ms> <V> <mA> <mW> <ohm> <ambient C> <IR C> <pwm %> <auto 0/1> <src 0-2>
  *   CFG <src> <kp> <ki> <kd> <sp>        (reply to "get")
  *   JW <mJ delivered> <ms>               (the jw energy target was reached, power PID now holds)
@@ -18,7 +18,8 @@
  *   src <0-2>               choose PID input
  *   sp <src> <value>        setpoint of that input
  *   pid <src> <kp> <ki> <kd>
- *   jw <mJ> <mW>            100 % PWM until <mJ> are delivered (integrated V*I), then power PID at <mW>
+ *   jw <mJ> <mW> [s]        100 % PWM until <mJ> are delivered (integrated V*I), then power PID at <mW> for [s]
+ *                           (default 30 s), then heater off; replies JW <mJ> <ms> and JWDONE <ms>
  *   hb                      heartbeat; the GUI sends it every cycle
  *
  * Host watchdog: no complete line from the PC for HOST_TIMEOUT_MS -> auto off, heater 0.
@@ -53,7 +54,10 @@ const float BUS_VOLTS_PER_LSB = 0.008f;     // 8mV
 #define HEATER_MAX_SAFE_TEMP_C 100.0f  // IR above this forces the heater off in every mode
 #define HOST_TIMEOUT_MS 2000
 #define PWM_BITS 12                   // finer than 8 bit
-#define LOOP_MS 50
+#define LOOP_MS 10   // sensor read + control; the PC gets a DATA line only every DATA_MS
+#define DATA_MS 50
+#define JW_KP 0.03f  // power PID gains while 'jw' holds: about 7-20 mW per % duty, so Kp must stay small
+#define JW_KI 0.5f
 // Smallest duty the 12 bit PWM can make (1 count, about 0.024 %). PID and manual never go below it while the heater is
 // on; exactly 0 (pwm 0, auto 0, ALL OFF, watchdog, over-temperature) is still a real off.
 #define MIN_PWM_PCT (100.0f / ((1 << PWM_BITS) - 1))
@@ -79,6 +83,8 @@ bool jwActive = false;
 float jwTargetMj = 0, jwMj = 0, jwHoldMw = 0;  // jwMj: energy up to the last reading
 float jwLastMw = 0;
 uint32_t jwLastMs = 0;
+bool jwHold = false;  // after the energy target: power PID for jwHoldMs, then heater off
+uint32_t jwHoldMs = 30000, jwHoldEnd = 0;
 float pwmPct = 0;
 uint32_t lastRxMs = 0;
 
@@ -166,17 +172,19 @@ void handleCommand(const char *line) {
   if (strcmp(line, "hb") == 0) return;
   if (sscanf(line, "pwm %f", &a) == 1 && a >= 0 && a <= 100) {
     autoMode = false;
-    jwActive = false;
+    jwActive = jwHold = false;
     setHeater(a > 0 ? max(a, MIN_PWM_PCT) : 0);  // 0 stays a real off (ALL OFF, disconnect)
     Serial.printf("OK: pwm %g\n", pwmPct);
   } else if (sscanf(line, "auto %d", &n) == 1 && (n == 0 || n == 1)) {
-    jwActive = false;
+    jwActive = jwHold = false;
     if (n && !autoMode) resetPid(pid[activeSrc]);
     autoMode = n;
     if (!autoMode) setHeater(0);
     Serial.printf("OK: auto %d\n", n);
-  } else if (sscanf(line, "jw %f %f", &a, &b) == 2 && a > 0 && b > 0) {
+  } else if (sscanf(line, "jw %f %f %f", &a, &b, &c) >= 2 && a > 0 && b > 0) {
     autoMode = false;
+    jwHold = false;
+    jwHoldMs = (c > 0) ? (uint32_t)(c * 1000) : 30000;
     jwActive = true;
     jwTargetMj = a;
     jwMj = 0;
@@ -184,7 +192,7 @@ void handleCommand(const char *line) {
     jwLastMw = 0;
     jwLastMs = millis();
     setHeater(100);
-    Serial.printf("OK: jw %g mJ then %g mW\n", a, b);
+    Serial.printf("OK: jw %g mJ then %g mW for %g s\n", a, b, jwHoldMs / 1000.0f);
   } else if (sscanf(line, "src %d", &s) == 1 && s >= 0 && s < NUM_SRC) {
     activeSrc = (Src)s;
     resetPid(pid[s]);
@@ -226,10 +234,20 @@ void pollSerial() {
 void finishJw(float mj, uint32_t ms) {
   jwActive = false;
   activeSrc = SRC_POW;
-  pid[SRC_POW].sp = jwHoldMw;
-  resetPid(pid[SRC_POW]);
+  Pid &p = pid[SRC_POW];
+  p.sp = jwHoldMw;
+  p.kp = JW_KP;
+  p.ki = JW_KI;
+  p.kd = 0;
+  resetPid(p);
+  // bumpless: duty that gives the hold power if P follows duty (measured at 100 %), the I term carries it
+  float duty = constrain(100.0f * jwHoldMw / max(jwLastMw, 1.0f), 0.0f, 100.0f);
+  p.integral = constrain((duty - p.kp * (p.sp - jwLastMw)) / p.ki, 0.0f, 100.0f / p.ki);
   autoMode = true;
-  setHeater(max(runPid(pid[SRC_POW], jwLastMw, LOOP_MS / 1000.0f), MIN_PWM_PCT));
+  activeSrc = SRC_POW;
+  setHeater(max(duty, MIN_PWM_PCT));
+  jwHold = true;
+  jwHoldEnd = ms + jwHoldMs;
   Serial.printf("JW %.1f %lu\n", mj, (unsigned long)ms);
 }
 
@@ -238,12 +256,12 @@ void setup() {
   Serial.begin(115200);
   Wire.begin(I2C_SDA, I2C_SCL);
 
-  // INA3221: all 3 channels enabled, continuous shunt+bus conversion, 1.1 ms each, averaged over 4 samples
-  // (config 0x7327: AVG bits 11-9 = 001). One cycle = 3 ch * 2.2 ms * 4 = about 26 ms, so every reading is a mean over
-  // about 25 PWM periods and each 50 ms loop gets a fresh one; it lags the heater by roughly 15 ms.
+  // INA3221: only channel 3 (the heater), continuous shunt+bus conversion, 1.1 ms each, averaged over 4 samples
+  // (config 0x1327: CH3 only, AVG bits 11-9 = 001). One cycle = 2.2 ms * 4 = 8.8 ms, so every 10 ms loop gets a fresh
+  // reading that is a mean over about 9 PWM periods; it lags the heater by roughly 5 ms.
   Wire.beginTransmission(INA3221_ADDR);
   Wire.write(INA3221_REG_CONFIG);
-  Wire.write(0x73);
+  Wire.write(0x13);
   Wire.write(0x27);
   Wire.endTransmission();
 
@@ -272,8 +290,13 @@ void loop() {
 
   float busVoltage, current, power, resistance;
   readIna3221Channel(3, busVoltage, current, power, resistance);
-  float ambientTemp = readMlxTemperature(MLX90614_REG_TA);
-  float objectTemp = readMlxTemperature(MLX90614_REG_TOBJ1);
+  static float ambientTemp = NAN, objectTemp = NAN;
+  static uint32_t lastData = 0;
+  bool dataDue = now - lastData >= DATA_MS;
+  if (dataDue || (autoMode && activeSrc == SRC_IR)) {  // the IR sensor is slow anyway, skip it in the fast loop
+    ambientTemp = readMlxTemperature(MLX90614_REG_TA);
+    objectTemp = readMlxTemperature(MLX90614_REG_TOBJ1);
+  }
 
   if (jwActive) {
     float mw = isnan(power) ? 0 : power * 1000.0f;
@@ -299,13 +322,21 @@ void loop() {
       setHeater(0);
     }
   }
+  if (jwHold && now >= jwHoldEnd) {  // hold time over: heater off, tell the PC
+    jwHold = false;
+    autoMode = false;
+    setHeater(0);
+    Serial.printf("JWDONE %lu\n", (unsigned long)now);
+  }
   if (!isnan(objectTemp) && objectTemp >= HEATER_MAX_SAFE_TEMP_C) setHeater(0);
   if (now - lastRxMs > HOST_TIMEOUT_MS) {  // PC gone: no PWM at all
-    jwActive = false;
+    jwActive = jwHold = false;
     autoMode = false;
     setHeater(0);
   }
 
+  if (!dataDue) return;
+  lastData = now;
   Serial.printf("DATA %lu %.3f %.3f %.3f %.2f %.2f %.2f %.1f %d %d\n", (unsigned long)now,
                 busVoltage, current * 1000.0f, power * 1000.0f, resistance, ambientTemp,
                 objectTemp, pwmPct, autoMode ? 1 : 0, (int)activeSrc);
