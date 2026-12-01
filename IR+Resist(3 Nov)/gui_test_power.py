@@ -57,7 +57,7 @@ CSV_HEADER = ["serial_number", "time_s", "timestamp", "ir_C", "resistance_ohm", 
               "power_mW", "pwm_pct", "pid_auto", "pid_input"]
 SRC = {"ir": 0, "res": 1, "pow": 2}  # PID inputs in the firmware
 SRC_NAMES = ["IR temp (°C)", "Resistance (Ω)", "Power (mW)"]
-SRC_DEFAULTS = [("0", "5", "0.05", "0"), ("0", "0.5", "0", "0"), ("0", "0.3", "0.5", "0")]  # SP, Kp, Ki, Kd
+SRC_DEFAULTS = [("0", "5", "0.05", "0"), ("0", "0.5", "0", "0"), ("0", "0.03", "0.5", "0")]  # SP, Kp, Ki, Kd
 
 T_R0, T_PULSE, T_RHOLD, T_IR = 3.0, 2.0, 20.0, 20.0  # phase lengths (s); T_RHOLD is for Set to only
 R0_PWM = 1.0      # R0 is read at this PWM %

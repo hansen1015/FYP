@@ -56,8 +56,6 @@ const float BUS_VOLTS_PER_LSB = 0.008f;     // 8mV
 #define PWM_BITS 12                   // finer than 8 bit
 #define LOOP_MS 10   // sensor read + control; the PC gets a DATA line only every DATA_MS
 #define DATA_MS 50
-#define JW_KP 0.03f  // power PID gains while 'jw' holds: about 7-20 mW per % duty, so Kp must stay small
-#define JW_KI 0.5f
 // Smallest duty the 12 bit PWM can make (1 count, about 0.024 %). PID and manual never go below it while the heater is
 // on; exactly 0 (pwm 0, auto 0, ALL OFF, watchdog, over-temperature) is still a real off.
 #define MIN_PWM_PCT (100.0f / ((1 << PWM_BITS) - 1))
@@ -73,7 +71,7 @@ struct Pid {
 Pid pid[NUM_SRC] = {
     {5.0f, 0.05f, 0.0f, 0.0f, 0, 0, false},  // IR
     {0.5f, 0.0f, 0.0f, 0.0f, 0, 0, false},   // resistance
-    {0.3f, 0.5f, 0.0f, 0.0f, 0, 0, false},   // power (mW -> %: about 3 mW per % at the working point)
+    {0.03f, 0.5f, 0.0f, 0.0f, 0, 0, false},  // power (mW -> %): about 7-20 mW per % duty, so Kp stays small
 };
 Src activeSrc = SRC_IR;
 bool autoMode = false;
@@ -236,13 +234,10 @@ void finishJw(float mj, uint32_t ms) {
   activeSrc = SRC_POW;
   Pid &p = pid[SRC_POW];
   p.sp = jwHoldMw;
-  p.kp = JW_KP;
-  p.ki = JW_KI;
-  p.kd = 0;
   resetPid(p);
   // bumpless: duty that gives the hold power if P follows duty (measured at 100 %), the I term carries it
   float duty = constrain(100.0f * jwHoldMw / max(jwLastMw, 1.0f), 0.0f, 100.0f);
-  p.integral = constrain((duty - p.kp * (p.sp - jwLastMw)) / p.ki, 0.0f, 100.0f / p.ki);
+  if (p.ki > 0) p.integral = constrain((duty - p.kp * (p.sp - jwLastMw)) / p.ki, 0.0f, 100.0f / p.ki);  // gains: the ones set from the GUI
   autoMode = true;
   activeSrc = SRC_POW;
   setHeater(max(duty, MIN_PWM_PCT));
